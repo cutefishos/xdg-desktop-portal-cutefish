@@ -148,8 +148,44 @@ static std::string drmNodeFor(dev_t device)
 // refuse gbm_bo_create_with_modifiers even for LINEAR, while the flag form
 // allocates a linear buffer fine; both forms are tried so the buffer path
 // accepts whatever the modifier probe accepted.
+std::vector<uint64_t> ScreenCastStream::extractModifiers(const spa_pod *pod)
+{
+    std::vector<uint64_t> modifiers;
+    if (!pod)
+        return modifiers;
+    if (spa_pod_is_long(pod)) {
+        int64_t value = 0;
+        if (spa_pod_get_long(pod, &value) == 0)
+            modifiers.push_back(uint64_t(value));
+        return modifiers;
+    }
+    if (spa_pod_is_choice(pod) && SPA_POD_CHOICE_VALUE_TYPE(pod) == SPA_TYPE_Long
+        && SPA_POD_CHOICE_VALUE_SIZE(pod) == sizeof(int64_t)) {
+        const uint32_t count = SPA_POD_CHOICE_N_VALUES(pod);
+        if (count == 0)
+            return modifiers;
+        const uint32_t choiceType = SPA_POD_CHOICE_TYPE(pod);
+        const auto *values = static_cast<const int64_t *>(SPA_POD_CHOICE_VALUES(pod));
+        if (choiceType == SPA_CHOICE_None) {
+            modifiers.push_back(uint64_t(values[0]));
+            return modifiers;
+        }
+        if (choiceType == SPA_CHOICE_Enum) {
+            // For multi-value enums, index 0 is the default and alternatives follow it.
+            // A single-value enum (count == 1) carries its value at index 0.
+            const uint32_t start = count > 1 ? 1 : 0;
+            modifiers.reserve(count - start);
+            for (uint32_t index = start; index < count; ++index)
+                modifiers.push_back(uint64_t(values[index]));
+        }
+    }
+    return modifiers;
+}
+
 static gbm_bo *allocateDmaBuf(gbm_device *gbm, const base::Size &size, uint32_t format, uint64_t modifier)
 {
+    if (!gbm)
+        return nullptr;
     const auto width = uint32_t(size.width());
     const auto height = uint32_t(size.height());
     if (modifier != DRM_FORMAT_MOD_INVALID) {
@@ -282,39 +318,44 @@ bool ScreenCastStream::openGbm()
 // then plain memory. `fixate` puts the modifier settled on ahead of them so
 // PipeWire's next format is that one.
 void ScreenCastStream::buildFormats(spa_pod_builder *builder,
-                                    std::vector<const spa_pod *> &params, bool fixate) const
+                                    std::vector<uint32_t> &offsets, bool fixate) const
 {
     const spa_rectangle size {uint32_t(m_size.width()), uint32_t(m_size.height())};
     const spa_fraction variable {0, 1};
     const spa_fraction minimum {1, 1};
     const spa_fraction maximum {uint32_t(m_maxFramerate), 1};
-    const auto timing = [&](spa_pod_frame *frame) {
+    // Record byte offsets rather than raw pointers: spa_pod_dynamic_builder may
+    // realloc() its backing storage on subsequent pods and invalidate earlier pointers.
+    const auto timing = [&](spa_pod_frame *frame, uint32_t startOffset) {
         spa_pod_builder_add(builder, SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size),
                             SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&variable),
                             SPA_FORMAT_VIDEO_maxFramerate,
                             SPA_POD_CHOICE_RANGE_Fraction(&maximum, &minimum, &maximum), 0);
-        params.push_back(static_cast<const spa_pod *>(spa_pod_builder_pop(builder, frame)));
+        if (spa_pod_builder_pop(builder, frame))
+            offsets.push_back(startOffset);
     };
-    const auto begin = [&](spa_pod_frame *frame, spa_video_format format) {
+    const auto begin = [&](spa_pod_frame *frame, spa_video_format format) -> uint32_t {
+        const uint32_t startOffset = builder->state.offset;
         spa_pod_builder_push_object(builder, frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
         spa_pod_builder_add(builder, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
                             SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
                             SPA_FORMAT_VIDEO_format, SPA_POD_Id(format), 0);
+        return startOffset;
     };
 
     if (fixate) {
         spa_pod_frame frame;
-        begin(&frame, spaFormat(m_fixateFormat));
+        const uint32_t startOffset = begin(&frame, spaFormat(m_fixateFormat));
         spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
         spa_pod_builder_long(builder, int64_t(m_fixateModifier));
-        timing(&frame);
+        timing(&frame, startOffset);
     }
     if (!m_avoidDmaBuf && m_gbm) {
         for (const auto &[format, modifiers] : m_session->dmabufFormats()) {
             if (spaFormat(format) == SPA_VIDEO_FORMAT_UNKNOWN || modifiers.empty())
                 continue;
             spa_pod_frame frame, choice;
-            begin(&frame, spaFormat(format));
+            const uint32_t startOffset = begin(&frame, spaFormat(format));
             spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_modifier,
                                  SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
             spa_pod_builder_push_choice(builder, &choice, SPA_CHOICE_Enum, 0);
@@ -323,11 +364,12 @@ void ScreenCastStream::buildFormats(spa_pod_builder *builder,
             for (const uint64_t modifier : modifiers)
                 spa_pod_builder_long(builder, int64_t(modifier));
             spa_pod_builder_pop(builder, &choice);
-            timing(&frame);
+            timing(&frame, startOffset);
         }
     }
     {
         spa_pod_frame frame;
+        const uint32_t startOffset = builder->state.offset;
         spa_pod_builder_push_object(builder, &frame, SPA_TYPE_OBJECT_Format,
                                     SPA_PARAM_EnumFormat);
         spa_pod_builder_add(builder, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
@@ -336,7 +378,7 @@ void ScreenCastStream::buildFormats(spa_pod_builder *builder,
                             SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRA,
                                                    SPA_VIDEO_FORMAT_BGRx),
                             0);
-        timing(&frame);
+        timing(&frame, startOffset);
     }
 }
 
@@ -356,8 +398,14 @@ bool ScreenCastStream::connectStream()
     uint8_t storage[4096];
     spa_pod_dynamic_builder builder;
     spa_pod_dynamic_builder_init(&builder, storage, sizeof(storage), 4096);
+    std::vector<uint32_t> offsets;
+    buildFormats(&builder.b, offsets, false);
     std::vector<const spa_pod *> params;
-    buildFormats(&builder.b, params, false);
+    params.reserve(offsets.size());
+    for (const uint32_t offset : offsets) {
+        if (builder.b.data && offset < builder.b.state.offset && offset < builder.b.size)
+            params.push_back(SPA_PTROFF(builder.b.data, offset, const spa_pod));
+    }
     const int result = pw_stream_connect(
             m_stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
             static_cast<pw_stream_flags>(PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_ALLOC_BUFFERS),
@@ -376,8 +424,14 @@ void ScreenCastStream::updateParams(bool fixate)
     uint8_t storage[4096];
     spa_pod_dynamic_builder builder;
     spa_pod_dynamic_builder_init(&builder, storage, sizeof(storage), 4096);
+    std::vector<uint32_t> offsets;
+    buildFormats(&builder.b, offsets, fixate);
     std::vector<const spa_pod *> params;
-    buildFormats(&builder.b, params, fixate);
+    params.reserve(offsets.size());
+    for (const uint32_t offset : offsets) {
+        if (builder.b.data && offset < builder.b.state.offset && offset < builder.b.size)
+            params.push_back(SPA_PTROFF(builder.b.data, offset, const spa_pod));
+    }
     pw_stream_update_params(m_stream, params.data(), uint32_t(params.size()));
     spa_pod_dynamic_builder_clean(&builder);
 }
@@ -419,18 +473,48 @@ void ScreenCastStream::handleStateChanged(int previous, int state, const char *e
 // none does, and DMA-BUFs are withdrawn from the offer.
 bool ScreenCastStream::chooseModifier(uint32_t format, const std::vector<uint64_t> &modifiers)
 {
-    if (!m_gbm || modifiers.empty())
+    if (!m_gbm || format == DRM_FORMAT_INVALID || modifiers.empty())
         return false;
-    gbm_bo *bo = gbm_bo_create_with_modifiers2(m_gbm, uint32_t(m_size.width()),
-                                               uint32_t(m_size.height()), format,
-                                               modifiers.data(), unsigned(modifiers.size()),
-                                               GBM_BO_USE_RENDERING);
-    for (auto it = modifiers.begin(); !bo && it != modifiers.end(); ++it)
-        bo = allocateDmaBuf(m_gbm, m_size, format, *it);
+    const base::Size size = !m_formatSize.isEmpty() ? m_formatSize : m_size;
+    if (size.isEmpty())
+        return false;
+    std::vector<uint64_t> explicitModifiers;
+    explicitModifiers.reserve(modifiers.size());
+    bool allowInvalid = false;
+    for (const uint64_t modifier : modifiers) {
+        if (modifier == DRM_FORMAT_MOD_INVALID)
+            allowInvalid = true;
+        else
+            explicitModifiers.push_back(modifier);
+    }
+    gbm_bo *bo = nullptr;
+    if (!explicitModifiers.empty()) {
+        bo = gbm_bo_create_with_modifiers2(m_gbm, uint32_t(size.width()),
+                                           uint32_t(size.height()), format,
+                                           explicitModifiers.data(),
+                                           unsigned(explicitModifiers.size()),
+                                           GBM_BO_USE_RENDERING);
+        for (auto it = explicitModifiers.begin(); !bo && it != explicitModifiers.end(); ++it)
+            bo = allocateDmaBuf(m_gbm, size, format, *it);
+    }
+    bool usedInvalid = false;
+    if (!bo && allowInvalid) {
+        bo = allocateDmaBuf(m_gbm, size, format, DRM_FORMAT_MOD_INVALID);
+        usedInvalid = (bo != nullptr);
+    }
     if (!bo)
         return false;
-    m_fixateModifier = gbm_bo_get_modifier(bo);
+    const uint64_t allocatedModifier = gbm_bo_get_modifier(bo);
     gbm_bo_destroy(bo);
+    const bool offered =
+            std::find(modifiers.begin(), modifiers.end(), allocatedModifier) != modifiers.end();
+    if (offered) {
+        m_fixateModifier = allocatedModifier;
+    } else if (usedInvalid || allowInvalid) {
+        m_fixateModifier = DRM_FORMAT_MOD_INVALID;
+    } else {
+        return false;
+    }
     m_fixateFormat = format;
     return true;
 }
@@ -454,13 +538,7 @@ void ScreenCastStream::handleFormat(const spa_pod *param)
     if (modifier) {
         const uint32_t format = drmFormat(info.format);
         if (modifier->flags & SPA_POD_PROP_FLAG_DONT_FIXATE) {
-            const spa_pod *choice = &modifier->value;
-            const uint32_t count = SPA_POD_CHOICE_N_VALUES(choice);
-            const auto *values = static_cast<const int64_t *>(SPA_POD_CHOICE_VALUES(choice));
-            // The first value is the default; the alternatives follow it.
-            std::vector<uint64_t> modifiers;
-            for (uint32_t index = 1; index < count; ++index)
-                modifiers.push_back(uint64_t(values[index]));
+            const std::vector<uint64_t> modifiers = extractModifiers(&modifier->value);
             if (chooseModifier(format, modifiers)) {
                 updateParams(true);
             } else {
@@ -471,11 +549,16 @@ void ScreenCastStream::handleFormat(const spa_pod *param)
             }
             return;
         }
+        if (!m_gbm || format == DRM_FORMAT_INVALID) {
+            m_avoidDmaBuf = true;
+            updateParams();
+            return;
+        }
         m_dmabuf = true;
         m_drmFormat = format;
         m_modifier = uint64_t(info.modifier);
         dataType = 1 << SPA_DATA_DmaBuf;
-        if (m_modifier != DRM_FORMAT_MOD_INVALID && m_gbm)
+        if (m_modifier != DRM_FORMAT_MOD_INVALID)
             blocks = std::max(1, gbm_device_get_format_modifier_plane_count(m_gbm, m_drmFormat,
                                                                               m_modifier));
     }
@@ -485,6 +568,13 @@ void ScreenCastStream::handleFormat(const spa_pod *param)
     uint8_t storage[2048];
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
     std::vector<const spa_pod *> params;
+    const auto pushPod = [&](const void *pod) -> bool {
+        if (!pod)
+            return false;
+        params.push_back(static_cast<const spa_pod *>(pod));
+        return true;
+    };
+    bool podsOk = true;
     {
         spa_pod_frame frame;
         spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_ParamBuffers,
@@ -496,22 +586,28 @@ void ScreenCastStream::handleFormat(const spa_pod *param)
                                 SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride), 0);
         spa_pod_builder_add(&builder, SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
                             SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(dataType), 0);
-        params.push_back(static_cast<const spa_pod *>(spa_pod_builder_pop(&builder, &frame)));
+        podsOk = podsOk && pushPod(spa_pod_builder_pop(&builder, &frame));
     }
-    params.push_back(static_cast<const spa_pod *>(spa_pod_builder_add_object(
+    podsOk = podsOk && pushPod(spa_pod_builder_add_object(
             &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
             SPA_POD_Id(SPA_META_Header), SPA_PARAM_META_size,
-            SPA_POD_Int(sizeof(spa_meta_header)))));
-    params.push_back(static_cast<const spa_pod *>(spa_pod_builder_add_object(
+            SPA_POD_Int(sizeof(spa_meta_header))));
+    podsOk = podsOk && pushPod(spa_pod_builder_add_object(
             &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
             SPA_POD_Id(SPA_META_VideoTransform), SPA_PARAM_META_size,
-            SPA_POD_Int(sizeof(spa_meta_videotransform)))));
-    params.push_back(static_cast<const spa_pod *>(spa_pod_builder_add_object(
+            SPA_POD_Int(sizeof(spa_meta_videotransform))));
+    podsOk = podsOk && pushPod(spa_pod_builder_add_object(
             &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
             SPA_POD_Id(SPA_META_VideoDamage), SPA_PARAM_META_size,
             SPA_POD_CHOICE_RANGE_Int(sizeof(spa_meta_region) * damageRegions,
                                      sizeof(spa_meta_region),
-                                     sizeof(spa_meta_region) * damageRegions))));
+                                     sizeof(spa_meta_region) * damageRegions)));
+    if (!podsOk || builder.state.offset > builder.size) {
+        CF_WARNING(base::LogCategory::defaultCategory())
+                << "Failed to serialize PipeWire buffer parameters for" << m_target.name;
+        finish();
+        return;
+    }
     pw_stream_update_params(m_stream, params.data(), uint32_t(params.size()));
 }
 
@@ -670,10 +766,10 @@ void ScreenCastStream::beginCapture()
     m_lastCapture.restart();
     // A buffer filled before only needs what it missed since; a fresh one,
     // all of it.
-    std::vector<base::Rect> damage;
+    m_captureDamage.clear();
     if (entry && entry->filled)
-        damage.push_back(!entry->missed.isEmpty() ? entry->missed : base::Rect(0, 0, 0, 0));
-    if (!entry || !entry->wlBuffer || !m_session->capture(entry->wlBuffer, damage))
+        m_captureDamage.push_back(!entry->missed.isEmpty() ? entry->missed : base::Rect(0, 0, 0, 0));
+    if (!entry || !entry->wlBuffer || !m_session->capture(entry->wlBuffer, m_captureDamage))
         returnCurrent();
 }
 
@@ -704,13 +800,19 @@ void ScreenCastStream::frameReady(uint64_t presentationNs, uint32_t transform,
     if (spa_meta *meta = spa_buffer_find_meta(buffer, SPA_META_VideoDamage)) {
         auto *region = static_cast<spa_meta_region *>(spa_meta_first(meta));
         const uint32_t capacity = meta->size / sizeof(spa_meta_region);
-        const std::vector<base::Rect> rects =
-                uint32_t(damage.size()) > capacity ? std::vector<base::Rect> {changed} : damage;
         uint32_t index = 0;
-        for (const base::Rect &rect : rects) {
-            region[index].region =
-                    SPA_REGION(rect.x(), rect.y(), uint32_t(rect.width()), uint32_t(rect.height()));
-            ++index;
+        if (damage.size() > capacity) {
+            if (capacity > 0) {
+                region[0].region = SPA_REGION(changed.x(), changed.y(),
+                                              uint32_t(changed.width()), uint32_t(changed.height()));
+                index = 1;
+            }
+        } else {
+            for (const base::Rect &rect : damage) {
+                region[index].region = SPA_REGION(rect.x(), rect.y(),
+                                                  uint32_t(rect.width()), uint32_t(rect.height()));
+                ++index;
+            }
         }
         if (index < capacity)
             region[index].region = SPA_REGION(0, 0, 0, 0);
