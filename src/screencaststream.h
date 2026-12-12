@@ -52,6 +52,8 @@ public:
     cutefish::base::Size size() const { return m_size; }
     const CaptureTarget &target() const { return m_target; }
 
+    static std::vector<uint64_t> extractModifiers(const spa_pod *pod);
+
     // Exactly one of onReady and onFailed runs before the node id is known.
     // onReady runs inside a PipeWire callback and must leave the stream be;
     // the others run from the event loop and may destroy it.
@@ -66,7 +68,7 @@ private:
 
     bool connectStream();
     void updateParams(bool fixate = false);
-    void buildFormats(spa_pod_builder *builder, std::vector<const spa_pod *> &params,
+    void buildFormats(spa_pod_builder *builder, std::vector<uint32_t> &offsets,
                       bool fixate) const;
     bool openGbm();
     bool chooseModifier(uint32_t format, const std::vector<uint64_t> &modifiers);
@@ -101,6 +103,7 @@ private:
     uint64_t m_sequence = 0;
     pw_buffer *m_current = nullptr;
     std::vector<Buffer *> m_buffers;
+    std::vector<cutefish::base::Rect> m_captureDamage;
     cutefish::base::ElapsedTimer m_lastCapture;
     cutefish::base::Timer m_throttle;
     // DMA-BUF negotiation: the device the compositor named, and what the

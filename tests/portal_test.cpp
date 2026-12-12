@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "portaltest.h"
+#include "screencaststream.h"
+
+#include <spa/pod/builder.h>
+#include <spa/pod/dynamic.h>
 
 // Settings
 
@@ -627,6 +631,87 @@ TEST_F(ScreenCastTest, StartWithoutCompositorFailsCleanly)
     EXPECT_TRUE(client.callAt(kRequest + "start", "org.freedesktop.impl.portal.Request", "Close").isError());
     EXPECT_TRUE(exists("start"));
     EXPECT_EQ(result(start("unknown")).first, 2u);
+}
+
+
+TEST(ScreenCastModifiersTest, ExtractModifiersHandlesLongNoneEnumAndRejectsOtherChoices)
+{
+    EXPECT_TRUE(ScreenCastStream::extractModifiers(nullptr).empty());
+
+    // Plain SPA_TYPE_Long
+    {
+        uint8_t buf[128];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+
+        spa_pod_builder_long(&b, 0x1234LL);
+        const auto mods = ScreenCastStream::extractModifiers(reinterpret_cast<const spa_pod *>(buf));
+        EXPECT_EQ(mods, (std::vector<uint64_t>{0x1234ULL}));
+    }
+
+    // SPA_CHOICE_None with 1 value
+    {
+        uint8_t buf[128];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+        spa_pod_frame f;
+        spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_None, 0);
+        spa_pod_builder_long(&b, 0x10LL);
+        auto *pod = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &f));
+        ASSERT_NE(pod, nullptr);
+        EXPECT_EQ(ScreenCastStream::extractModifiers(pod), (std::vector<uint64_t>{0x10ULL}));
+    }
+
+    // SPA_CHOICE_None with malformed extra values only reads index 0
+    {
+        uint8_t buf[128];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+        spa_pod_frame f;
+        spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_None, 0);
+        spa_pod_builder_long(&b, 0x10LL);
+        spa_pod_builder_long(&b, 0x20LL);
+        auto *pod = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &f));
+        ASSERT_NE(pod, nullptr);
+        EXPECT_EQ(ScreenCastStream::extractModifiers(pod), (std::vector<uint64_t>{0x10ULL}));
+    }
+
+    // SPA_CHOICE_Enum with single value (count == 1)
+    {
+        uint8_t buf[128];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+        spa_pod_frame f;
+        spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_Enum, 0);
+        spa_pod_builder_long(&b, 0x30LL);
+        auto *pod = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &f));
+        ASSERT_NE(pod, nullptr);
+        EXPECT_EQ(ScreenCastStream::extractModifiers(pod), (std::vector<uint64_t>{0x30ULL}));
+    }
+
+    // SPA_CHOICE_Enum with default + 2 alternatives (count == 3)
+    {
+        uint8_t buf[128];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+        spa_pod_frame f;
+        spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_Enum, 0);
+        spa_pod_builder_long(&b, 0x10LL); // default
+        spa_pod_builder_long(&b, 0x10LL);
+        spa_pod_builder_long(&b, 0x20LL);
+        auto *pod = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &f));
+        ASSERT_NE(pod, nullptr);
+        EXPECT_EQ(ScreenCastStream::extractModifiers(pod), (std::vector<uint64_t>{0x10ULL, 0x20ULL}));
+    }
+
+    // SPA_CHOICE_Range is rejected
+    {
+        uint8_t buf[128];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+        spa_pod_frame f;
+        spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_Range, 0);
+        spa_pod_builder_long(&b, 0x10LL);
+        spa_pod_builder_long(&b, 0x0LL);
+        spa_pod_builder_long(&b, 0x20LL);
+        auto *pod = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &f));
+        ASSERT_NE(pod, nullptr);
+        EXPECT_TRUE(ScreenCastStream::extractModifiers(pod).empty());
+    }
 }
 
 int main(int argc, char **argv)
