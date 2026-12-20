@@ -180,6 +180,8 @@ ScreenCastStream::ScreenCastStream(WaylandCapture *wayland, PipeWireCore *pipewi
 {
     m_throttle.setSingleShot(true);
     m_throttle.onTimeout = [this] { beginCapture(); };
+    m_idle.setSingleShot(true);
+    m_idle.onTimeout = [this] { refreshSession(); };
     // Emitted outside PipeWire callbacks, so the stream can go right away, and
     // it must: the core is destroyed as soon as the signal returns.
     m_pipewireDisconnected = pipewire->disconnected.connect([this] {
@@ -197,6 +199,7 @@ ScreenCastStream::~ScreenCastStream()
 {
     m_finished = true;
     m_throttle.stop();
+    m_idle.stop();
     if (m_session)
         m_session->cancel();
     destroyStream();
@@ -221,11 +224,22 @@ bool ScreenCastStream::start()
 {
     if (!m_wayland->connectToDisplay() || !m_pipewire->connectToDaemon())
         return false;
-    m_session = m_target.kind == CaptureTarget::Kind::Window
-            ? m_wayland->createToplevelSession(m_target.name, m_cursor)
-            : m_wayland->createSession(m_target.name, m_cursor);
+    m_session = openSession();
     if (!m_session)
         return false;
+    bindSession();
+    return true;
+}
+
+std::unique_ptr<CaptureSession> ScreenCastStream::openSession()
+{
+    return m_target.kind == CaptureTarget::Kind::Window
+            ? m_wayland->createToplevelSession(m_target.name, m_cursor)
+            : m_wayland->createSession(m_target.name, m_cursor);
+}
+
+void ScreenCastStream::bindSession()
+{
     m_session->onStopped = [this] {
         finish();
     };
@@ -252,8 +266,38 @@ bool ScreenCastStream::start()
             m_size = m_session->bufferSize();
             updateParams();
         }
+        // A replacement session can capture once its constraints are known.
+        if (std::exchange(m_awaitingConstraints, false))
+            captureNext();
     };
-    return true;
+}
+
+void ScreenCastStream::armIdle()
+{
+    if (!m_finished && m_streaming)
+        m_idle.start(std::chrono::milliseconds(1000));
+}
+
+// A new session's first frame is painted whether or not anything changed.
+void ScreenCastStream::refreshSession()
+{
+    if (m_finished || !m_streaming || !m_stream)
+        return;
+    returnCurrent();
+    auto fresh = openSession();
+    if (!fresh)
+        return;
+    m_session = std::move(fresh);
+    bindSession();
+    m_awaitingConstraints = true;
+    // Its forced first frame must not start another idle period: the screen
+    // is still, and a replacement every second would only repeat the same paint.
+    m_awaitingForcedFrame = true;
+    // Damage is relative to a session's previous frame; this one has none.
+    for (Buffer *buffer : m_buffers) {
+        buffer->filled = false;
+        buffer->missed = base::Rect();
+    }
 }
 
 bool ScreenCastStream::openGbm()
@@ -396,6 +440,7 @@ void ScreenCastStream::handleStateChanged(int previous, int state, const char *e
     case PW_STREAM_STATE_PAUSED:
         m_streaming = false;
         m_throttle.stop();
+        m_idle.stop();
         if (m_current)
             returnCurrent();
         if (!m_announced && pw_stream_get_node_id(m_stream) != SPA_ID_INVALID) {
@@ -407,6 +452,7 @@ void ScreenCastStream::handleStateChanged(int previous, int state, const char *e
         break;
     case PW_STREAM_STATE_STREAMING:
         m_streaming = true;
+        armIdle();
         captureNext();
         break;
     default:
@@ -639,8 +685,8 @@ void ScreenCastStream::removeBuffer(pw_buffer *buffer)
 
 void ScreenCastStream::captureNext()
 {
-    if (m_finished || !m_streaming || m_current || m_throttle.isActive() || !m_session
-        || m_session->capturing())
+    if (m_finished || !m_streaming || m_awaitingConstraints || m_current || m_throttle.isActive()
+        || !m_session || m_session->capturing())
         return;
     m_current = pw_stream_dequeue_buffer(m_stream);
     const int interval = 1000 / std::max(m_framerate, 1);
@@ -683,6 +729,8 @@ void ScreenCastStream::frameReady(uint64_t presentationNs, uint32_t transform,
     if (!m_current)
         return;
     m_failures = 0;
+    if (!std::exchange(m_awaitingForcedFrame, false))
+        armIdle();
     spa_buffer *buffer = m_current->buffer;
     if (auto *header = static_cast<spa_meta_header *>(
                 spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(spa_meta_header)))) {
@@ -774,6 +822,7 @@ void ScreenCastStream::finish()
         return;
     m_finished = true;
     m_throttle.stop();
+    m_idle.stop();
     if (m_session)
         m_session->cancel();
     // Callers may be PipeWire callbacks, where the stream cannot be destroyed.

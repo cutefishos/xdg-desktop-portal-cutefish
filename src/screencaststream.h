@@ -79,6 +79,10 @@ private:
     void frameReady(uint64_t presentationNs, uint32_t transform, const std::vector<cutefish::base::Rect> &damage);
     void frameFailed(uint32_t reason);
     void returnCurrent();
+    std::unique_ptr<CaptureSession> openSession();
+    void bindSession();
+    void armIdle();
+    void refreshSession();
     void destroyStream();
     void finish();
 
@@ -103,6 +107,13 @@ private:
     std::vector<Buffer *> m_buffers;
     cutefish::base::ElapsedTimer m_lastCapture;
     cutefish::base::Timer m_throttle;
+    // The compositor only delivers a frame when the screen changes, so a still
+    // screen leaves a consumer that joined late with no picture at all. After
+    // a quiet spell the capture session is replaced: a session's first frame
+    // is always a complete, forced paint.
+    cutefish::base::Timer m_idle;
+    bool m_awaitingConstraints = false;
+    bool m_awaitingForcedFrame = false;
     // DMA-BUF negotiation: the device the compositor named, and what the
     // consumer settled on. A failed allocation withdraws the offer.
     int m_gbmFd = -1;
