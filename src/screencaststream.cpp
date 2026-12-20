@@ -304,6 +304,9 @@ bool ScreenCastStream::openGbm()
 {
     if (m_gbm)
         return true;
+    // CUTEFISH_PORTAL_SHM=1 keeps the stream in plain memory (no DMA-BUF).
+    if (const char *shm = std::getenv("CUTEFISH_PORTAL_SHM"); shm && std::string(shm) == "1")
+        return false;
     if (!m_wayland->dmabufAvailable() || !m_session->dmabufDevice()
         || m_session->dmabufFormats().empty())
         return false;
