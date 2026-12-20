@@ -14,6 +14,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 using namespace cutefish;
@@ -153,6 +154,10 @@ public:
     uint32_t persistMode = persistNone;
     bool started = false;
     bool closed = false;
+    // A RemoteDesktop session: one session for the streams and the input.
+    bool remote = false;
+    bool sourcesSelected = false;
+    RemoteSessionHooks hooks;
     uint32_t types = sourceMonitor;
     std::vector<std::string> restore;
     std::vector<std::unique_ptr<ScreenCastStream>> streams;
@@ -181,6 +186,7 @@ public:
 
     ~StartRequest()
     {
+        *alive = false;
         if (session->request == this)
             session->request = nullptr;
     }
@@ -193,6 +199,12 @@ public:
 
     void run(const std::string &parentWindow)
     {
+        // A RemoteDesktop session that chose no sources is input only.
+        if (session->remote && !session->sourcesSelected) {
+            session->started = true;
+            reply({});
+            return;
+        }
         if (!wayland->connectToDisplay() || !wayland->captureAvailable()) {
             CF_WARNING(base::LogCategory::defaultCategory()) << "Screen capture is unavailable on this Wayland display";
             finish(2);
@@ -257,6 +269,10 @@ public:
         }
         if (response != 0)
             pending.clear();
+        // A remote session that did not start has nothing left to offer.
+        if (response != 0 && session->remote) {
+            later(session->alive, [session = this->session] { session->close(false); });
+        }
         session->deleteRequestLater(this);
     }
 
@@ -385,7 +401,24 @@ private:
         session->streams = std::move(pending);
         session->started = true;
         pending.clear();
-        finish(0, results);
+        reply(results);
+    }
+
+    // Answers Start; a RemoteDesktop session first gets the user's say on the input.
+    void reply(VariantMap results)
+    {
+        if (!session->hooks.beforeReply) {
+            finish(0, results);
+            return;
+        }
+        session->hooks.beforeReply([this, results, alive = this->alive](uint32_t response,
+                                                                         const VariantMap &extra) mutable {
+            if (!*alive || finished)
+                return;
+            for (const auto &[key, value] : extra)
+                results[key] = value;
+            finish(response, response == 0 ? results : VariantMap());
+        });
     }
 
     base::dbus::Connection *bus;
@@ -401,6 +434,8 @@ private:
     uint32_t granted = persistNone;
     bool prompting = false;
     bool finished = false;
+    // Callbacks that outlive the request check it before they answer.
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 };
 
 void ScreenCastSession::close(bool notify)
@@ -414,6 +449,8 @@ void ScreenCastSession::close(bool notify)
     if (notify)
         bus->emitSignal(path, sessionInterface, "Closed");
     object.reset();
+    if (auto closedHook = std::exchange(hooks.closed, {}))
+        closedHook();
     portal->deleteLater(this);
 }
 
@@ -518,9 +555,14 @@ void ScreenCastPortal::selectSources(MethodCall &call)
     }
     session->types = types & availableSourceTypes();
     session->cursorMode = cursorMode;
-    session->persistMode = persistMode;
-    const auto restore = options.find("restore_data");
-    session->restore = restore == options.end() ? std::vector<std::string>() : restoredMonitors(restore->second);
+    session->sourcesSelected = true;
+    // A RemoteDesktop session takes its persistence from SelectDevices.
+    if (!session->remote) {
+        session->persistMode = persistMode;
+        const auto restore = options.find("restore_data");
+        session->restore =
+                restore == options.end() ? std::vector<std::string>() : restoredMonitors(restore->second);
+    }
     call.reply(uint32_t(0), VariantMap());
 }
 
@@ -535,7 +577,7 @@ void ScreenCastPortal::start(MethodCall &call)
 
     ScreenCastSession *session = this->session(sessionHandle.path, call.message().sender());
     // One Start at a time: a second would leave the first without its reply.
-    if (!session || session->started || session->closed || session->request
+    if (!session || session->remote || session->started || session->closed || session->request
         || !base::strings::startsWith(handle.path, "/org/freedesktop/portal/desktop/request/")) {
         call.reply(uint32_t(2), VariantMap());
         return;
@@ -548,4 +590,93 @@ void ScreenCastPortal::start(MethodCall &call)
     StartRequest *request = owned.get();
     session->requests.emplace(request, std::move(owned));
     request->run(parentWindow);
+}
+
+bool ScreenCastPortal::createRemoteSession(const std::string &path, const std::string &sender,
+                                           const std::string &appId, RemoteSessionHooks hooks)
+{
+    if (!base::strings::startsWith(path, "/org/freedesktop/portal/desktop/session/") || m_sessions.count(path))
+        return false;
+    auto session = std::make_unique<ScreenCastSession>(this, path, sender, appId);
+    session->remote = true;
+    session->hooks = std::move(hooks);
+    if (!session->exportObject())
+        return false;
+    m_sessions.emplace(path, std::move(session));
+    return true;
+}
+
+bool ScreenCastPortal::hasRemoteSession(const std::string &path, const std::string &sender) const
+{
+    const ScreenCastSession *found = session(path, sender);
+    return found && found->remote && !found->closed;
+}
+
+bool ScreenCastPortal::selectRemoteDevices(const std::string &path, const std::string &sender,
+                                           const VariantMap &options)
+{
+    ScreenCastSession *found = session(path, sender);
+    if (!found || !found->remote || found->started || found->closed || found->request)
+        return false;
+    const uint32_t persistMode = optionUInt(options, "persist_mode", persistNone);
+    if (persistMode > persistUntilRevoked)
+        return false;
+    found->persistMode = persistMode;
+    const auto restore = options.find("restore_data");
+    found->restore = restore == options.end() ? std::vector<std::string>() : restoredMonitors(restore->second);
+    return true;
+}
+
+void ScreenCastPortal::startRemoteSession(MethodCall &call)
+{
+    ObjectPath handle;
+    ObjectPath sessionHandle;
+    std::string appId;
+    std::string parentWindow;
+    VariantMap options;
+    call.read(handle, sessionHandle, appId, parentWindow, options);
+
+    ScreenCastSession *found = session(sessionHandle.path, call.message().sender());
+    if (!found || !found->remote || found->started || found->closed || found->request
+        || !base::strings::startsWith(handle.path, "/org/freedesktop/portal/desktop/request/")) {
+        call.reply(uint32_t(2), VariantMap());
+        return;
+    }
+    auto owned = std::make_unique<StartRequest>(this, call, handle.path, found);
+    if (!owned->exportObject()) {
+        call.reply(uint32_t(2), VariantMap());
+        return;
+    }
+    StartRequest *request = owned.get();
+    found->requests.emplace(request, std::move(owned));
+    request->run(parentWindow);
+}
+
+void ScreenCastPortal::closeRemoteSession(const std::string &path)
+{
+    const auto it = m_sessions.find(path);
+    if (it != m_sessions.end() && it->second->remote)
+        it->second->close(true);
+}
+
+std::optional<StreamGeometry> ScreenCastPortal::streamGeometry(const std::string &path, uint32_t node) const
+{
+    const auto it = m_sessions.find(path);
+    if (it == m_sessions.end())
+        return std::nullopt;
+    for (const auto &stream : it->second->streams) {
+        if (stream->nodeId() != node || stream->target().kind != CaptureTarget::Kind::Monitor)
+            continue;
+        for (const CaptureOutput &output : m_wayland->outputs()) {
+            if (output.name != stream->target().name)
+                continue;
+            StreamGeometry geometry;
+            geometry.position = base::PointF(output.logicalPosition.x(), output.logicalPosition.y());
+            geometry.size = base::SizeF(output.logicalSize.width(), output.logicalSize.height());
+            geometry.pixelWidth = stream->size().width();
+            geometry.pixelHeight = stream->size().height();
+            return geometry;
+        }
+    }
+    return std::nullopt;
 }

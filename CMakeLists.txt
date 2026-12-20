@@ -32,10 +32,25 @@ function(portal_wayland_protocol target name directory)
         ${PROTOCOL_DIR}/${name}-protocol.c ${PROTOCOL_DIR}/${name}-client-protocol.h)
 endfunction()
 
+# The same, for a protocol this repository carries itself.
+function(portal_local_wayland_protocol target name)
+    set(xml ${CMAKE_CURRENT_SOURCE_DIR}/protocols/${name}.xml)
+    add_custom_command(OUTPUT ${PROTOCOL_DIR}/${name}-protocol.c
+        COMMAND ${WAYLAND_SCANNER} private-code ${xml} ${PROTOCOL_DIR}/${name}-protocol.c
+        DEPENDS ${xml} VERBATIM)
+    add_custom_command(OUTPUT ${PROTOCOL_DIR}/${name}-client-protocol.h
+        COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${PROTOCOL_DIR}/${name}-client-protocol.h
+        DEPENDS ${xml} VERBATIM)
+    target_sources(${target} PRIVATE
+        ${PROTOCOL_DIR}/${name}-protocol.c ${PROTOCOL_DIR}/${name}-client-protocol.h)
+endfunction()
+
 # Everything but main(), so the tests run the portals in their own process.
 add_library(portal-core STATIC
     src/appchooserportal.cpp
     src/appchooserportal.h
+    src/computercontrol.cpp
+    src/computercontrol.h
     src/inhibitportal.cpp
     src/inhibitportal.h
     src/settingsportal.cpp
@@ -48,6 +63,8 @@ add_library(portal-core STATIC
     src/pipewirecore.cpp
     src/pipewirecore.h
     src/requestobject.cpp
+    src/remotedesktopportal.cpp
+    src/remotedesktopportal.h
     src/requestobject.h
     src/screencastportal.cpp
     src/screencastportal.h
@@ -62,6 +79,7 @@ portal_wayland_protocol(portal-core ext-image-copy-capture-v1 staging/ext-image-
 portal_wayland_protocol(portal-core ext-foreign-toplevel-list-v1 staging/ext-foreign-toplevel-list)
 portal_wayland_protocol(portal-core xdg-output-unstable-v1 unstable/xdg-output)
 portal_wayland_protocol(portal-core linux-dmabuf-v1 stable/linux-dmabuf)
+portal_local_wayland_protocol(portal-core cutefish-computer-control-v1)
 target_include_directories(portal-core PRIVATE ${PROTOCOL_DIR})
 target_include_directories(portal-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(portal-core PUBLIC Cutefish::ToolkitBase PkgConfig::Systemd
