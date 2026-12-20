@@ -1,6 +1,7 @@
 #include "appchooserportal.h"
 #include "filechooserportal.h"
 #include "inhibitportal.h"
+#include "remotedesktopportal.h"
 #include "screencastportal.h"
 #include "settingsportal.h"
 
@@ -75,8 +76,9 @@ int main(int argc, char *argv[])
     FileChooserPortal fileChooser(bus);
     AppChooserPortal appChooser(bus);
     ScreenCastPortal screenCast(bus);
+    RemoteDesktopPortal remoteDesktop(bus, &screenCast);
     if (!settings.publish() || !inhibit.publish() || !fileChooser.publish() || !appChooser.publish()
-        || !screenCast.publish()) {
+        || !screenCast.publish() || !remoteDesktop.publish()) {
         CF_CRITICAL(base::LogCategory::defaultCategory()) << "Cannot export the portals";
         return 1;
     }
