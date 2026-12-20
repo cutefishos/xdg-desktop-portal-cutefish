@@ -264,8 +264,15 @@ WaylandCapture::~WaylandCapture()
 
 bool WaylandCapture::connectToDisplay()
 {
-    if (m_display)
-        return true;
+    if (m_display) {
+        // A compositor restart leaves this connection dead (or a connect
+        // that raced its startup left the capture globals unbound): probe
+        // it, and fall through to reconnect when it is unusable instead of
+        // reporting capture unavailable until the service is restarted.
+        if (captureAvailable() && (m_dispatching || wl_display_roundtrip(m_display) >= 0))
+            return true;
+        disconnect();
+    }
     m_display = wl_display_connect(nullptr);
     if (!m_display) {
         CF_WARNING(base::LogCategory::defaultCategory())
